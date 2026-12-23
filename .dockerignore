@@ -1,0 +1,15 @@
+*
+!app.py
+!inference.py
+!requirements.txt
+!dist/
+!dist/**
+!models/
+!models/**
+**/.env*
+**/*.db*
+**/*.pem
+**/*.key
+
+!checksums.json
+!restore_models.py
