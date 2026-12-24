@@ -3,8 +3,9 @@ title: SignalGuard Longformer
 emoji: 🛡️
 colorFrom: red
 colorTo: yellow
-sdk: docker
-app_port: 7860
+sdk: gradio
+app_file: app.py
+python_version: "3.12"
 ---
 
-Standalone Longformer inference backend for SignalGuard (`/health`, `/status`, `/predict`).
+Longformer inference endpoint (`/status`, `/predict`) and live tester for SignalGuard.
