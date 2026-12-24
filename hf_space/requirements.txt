@@ -1,4 +1,2 @@
 numpy>=1.26,<2.3
 tokenizers>=0.20
-fastapi
-uvicorn

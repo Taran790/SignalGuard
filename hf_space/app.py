@@ -1,4 +1,4 @@
-"""Gradio-compatible FastAPI Longformer inference backend for Hugging Face Spaces."""
+"""Native Gradio Longformer backend for Hugging Face Spaces (ZeroGPU & CPU compatible)."""
 import hashlib
 import json
 import os
@@ -15,9 +15,6 @@ if not hasattr(hashlib, 'file_digest'):
     hashlib.file_digest = _file_digest
 
 import gradio as gr
-import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
 
 try:
     import spaces
@@ -49,63 +46,55 @@ def restore_background():
 threading.Thread(target=restore_background, daemon=True).start()
 
 
-def check_auth(authorization: str | None):
+def check_token(tok):
     if not TOKEN:
-        return
-    if not authorization or not authorization.startswith('Bearer '):
-        raise HTTPException(status_code=401, detail='Unauthorized')
-    if not secrets.compare_digest(authorization[7:].strip(), TOKEN):
-        raise HTTPException(status_code=401, detail='Unauthorized')
+        return True
+    return isinstance(tok, str) and secrets.compare_digest(tok.strip(), TOKEN)
 
 
-api = FastAPI()
+def status_api(token=''):
+    if not check_token(token):
+        return {'error': 'Unauthorized', 'status_code': 401}
+    return {
+        'service': 'SignalGuard',
+        'available': [k for k in FOLDERS if available(k)],
+        'error': boot_error or None,
+    }
 
 
-@api.get('/health')
-def health():
-    avail = [k for k in FOLDERS if available(k)]
-    return {'ready': len(avail) == len(FOLDERS), 'available': avail, 'error': boot_error or None}
-
-
-@api.get('/status')
-def status(authorization: str | None = Header(default=None)):
-    check_auth(authorization)
-    return {'service': 'SignalGuard', 'available': [k for k in FOLDERS if available(k)]}
-
-
-@api.post('/predict')
-async def score(request: Request, authorization: str | None = Header(default=None)):
-    check_auth(authorization)
+@_gpu
+def predict_api(k=2, rows_json='[]', token=''):
+    if not check_token(token):
+        return {'error': 'Unauthorized', 'status_code': 401}
     try:
-        obj = await request.json()
+        k_int = int(k)
+        rows = json.loads(rows_json) if isinstance(rows_json, str) else rows_json
     except Exception:
-        raise HTTPException(status_code=400, detail='Invalid JSON')
-    if type(obj) != dict or type(obj.get('k')) != int or type(obj.get('rows')) != list:
-        raise HTTPException(status_code=400, detail='Invalid payload')
-    if not available(obj['k']):
-        return JSONResponse({'error': 'Model checkpoint still downloading or unavailable.'}, status_code=503)
+        return {'error': 'Invalid payload', 'status_code': 400}
+    if not available(k_int):
+        return {'error': 'Model checkpoint still downloading or unavailable.', 'status_code': 503}
     if not slots.acquire(blocking=False):
-        return JSONResponse({'error': 'Busy, please retry.'}, status_code=503)
+        return {'error': 'Busy, please retry.', 'status_code': 503}
     try:
-        return predict(obj['k'], obj['rows'])
+        return predict(k_int, rows)
     except ValueError:
-        raise HTTPException(status_code=400, detail='Invalid message prefix.')
+        return {'error': 'Invalid message prefix.', 'status_code': 400}
     finally:
         slots.release()
 
 
-@_gpu
-def refresh_status():
-    return {'available': [k for k in FOLDERS if available(k)], 'error': boot_error or None}
-
-
 with gr.Blocks(title='SignalGuard Longformer') as demo:
     gr.Markdown('# SignalGuard Longformer Backend')
-    gr.Markdown('Endpoints active for Render proxy: `/health`, `/status`, `/predict`.')
-    out = gr.JSON(label='Loaded checkpoints')
-    gr.Button('Refresh status').click(refresh_status, outputs=out)
+    gr.Markdown('Gradio API endpoints: `status` and `predict`.')
+    with gr.Row():
+        tok_in = gr.Textbox(label='Token (optional)', type='password', value='')
+        k_in = gr.Number(label='Checkpoint k', value=2, precision=0)
+    rows_in = gr.Textbox(label='Rows JSON', value='[[0,"Hello"],[1,"Hi"]]')
+    out = gr.JSON(label='Output')
+    with gr.Row():
+        gr.Button('Status').click(status_api, inputs=[tok_in], outputs=out, api_name='status')
+        gr.Button('Predict').click(predict_api, inputs=[k_in, rows_in, tok_in], outputs=out, api_name='predict')
 
-app = gr.mount_gradio_app(api, demo, path='/')
 
 if __name__ == '__main__':
-    uvicorn.run(app, host='0.0.0.0', port=int(os.getenv('PORT', '7860')))
+    demo.launch()

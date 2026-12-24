@@ -55,8 +55,47 @@ def longformer_cfg():
     url = read_config('LONGFORMER_URL').rstrip('/')
     token = read_config('LONGFORMER_TOKEN')
     return (url, token) if url else None
+def gradio_call(url, api_name, args, timeout=60):
+    post_req = Request(
+        f'{url}/gradio_api/call/{api_name}',
+        data=json.dumps({'data': args}).encode(),
+        headers={'Content-Type': 'application/json', 'User-Agent': 'SignalGuard/1.0'},
+        method='POST',
+    )
+    with urlopen(post_req, timeout=15) as resp:
+        ev_id = json.loads(resp.read().decode())['event_id']
+    get_req = Request(f'{url}/gradio_api/call/{api_name}/{ev_id}', headers={'User-Agent': 'SignalGuard/1.0'})
+    with urlopen(get_req, timeout=timeout) as resp:
+        event_type = ''
+        last_data = None
+        for raw_line in resp:
+            line = raw_line.decode('utf-8', errors='ignore').strip()
+            if line.startswith('event:'):
+                event_type = line[6:].strip()
+            elif line.startswith('data:'):
+                payload = line[5:].strip()
+                if event_type == 'complete':
+                    parsed = json.loads(payload)
+                    return parsed[0] if isinstance(parsed, list) and parsed else parsed
+                if event_type == 'error':
+                    raise RuntimeError(payload)
+                last_data = payload
+        if last_data is not None:
+            parsed = json.loads(last_data)
+            return parsed[0] if isinstance(parsed, list) and parsed else parsed
+    raise RuntimeError('Empty Gradio response')
 def longformer_proxy(method, path, body=None, timeout=15):
     url, token = longformer_cfg()
+    if '.hf.space' in url:
+        if path == '/status':
+            data = gradio_call(url, 'status', [token], timeout=timeout)
+        elif path == '/predict':
+            data = gradio_call(url, 'predict', [body['k'], json.dumps(body['rows']), token], timeout=timeout)
+        else:
+            raise ValueError(path)
+        if isinstance(data, dict) and data.get('status_code') in (400, 401, 503):
+            return data['status_code'], data
+        return 200, data
     headers = {'Content-Type': 'application/json', 'User-Agent': 'SignalGuard/1.0'}
     if token:
         headers['Authorization'] = f'Bearer {token}'
