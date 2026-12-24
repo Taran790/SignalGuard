@@ -54,7 +54,7 @@ def supabase_cfg():
 def supabase_req(method, path, body=None, extra=None):
     url, key = supabase_cfg()
     headers = {'apikey': key, 'Content-Type': 'application/json'}
-    if not key.startswith('sb_secret_'):
+    if not key.startswith('sb_'):
         headers['Authorization'] = f'Bearer {key}'
     if extra:
         headers.update(extra)
