@@ -47,22 +47,23 @@ def read_config(*names):
     return ''
 def env_gemini_key():
     return read_config('GEMINI_API_KEY', 'GOOGLE_API_KEY')
-def longformer_url():
-    return read_config('LONGFORMER_URL').rstrip('/')
-def longformer_req(method, path, body=None, timeout=10):
-    base = longformer_url()
-    headers = {'Content-Type': 'application/json'}
-    tok = read_config('LONGFORMER_TOKEN')
-    if tok:
-        headers['Authorization'] = f'Bearer {tok}'
-    data = json.dumps(body).encode() if body is not None else None
-    req = Request(f'{base}{path}', data=data, headers=headers, method=method)
-    with urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
 def supabase_cfg():
     url = read_config('SUPABASE_URL').rstrip('/')
     key = read_config('SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_KEY')
     return (url, key) if (url and key) else None
+def longformer_cfg():
+    url = read_config('LONGFORMER_URL').rstrip('/')
+    token = read_config('LONGFORMER_TOKEN')
+    return (url, token) if url else None
+def longformer_proxy(method, path, body=None, timeout=15):
+    url, token = longformer_cfg()
+    headers = {'Content-Type': 'application/json', 'User-Agent': 'SignalGuard/1.0'}
+    if token:
+        headers['Authorization'] = f'Bearer {token}'
+    data = json.dumps(body).encode() if body is not None else None
+    req = Request(f'{url}{path}', data=data, headers=headers, method=method)
+    with urlopen(req, timeout=timeout) as resp:
+        return resp.status, json.loads(resp.read().decode())
 def supabase_req(method, path, body=None, extra=None):
     url, key = supabase_cfg()
     headers = {'apikey': key, 'Content-Type': 'application/json'}
@@ -164,10 +165,10 @@ def throttled(_):return jsonify(error='Too many attempts. Please wait before try
 @app.get('/health')
 def health():
     ok=all(available(k) for k in FOLDERS)
-    remote = bool(longformer_url())
-    if os.environ.get('REQUIRE_LONGFORMER')=='1' and not ok and not remote:
+    remote=bool(longformer_cfg())
+    if os.environ.get('REQUIRE_LONGFORMER')=='1' and not (ok or remote):
         return jsonify(ready=False,longformer=False),503
-    return jsonify(ready=True,longformer='remote' if remote else ok,storage='supabase' if supabase_cfg() else 'local'),200
+    return jsonify(ready=True,longformer=ok or remote,longformer_mode='remote' if remote else ('local' if ok else 'disabled'),storage='supabase' if supabase_cfg() else 'local'),200
 
 @app.get('/')
 def home():
@@ -269,13 +270,14 @@ def history():
 
 @app.get('/status')
 def status():
-    if longformer_url():
+    if longformer_cfg():
         try:
-            data = longformer_req('GET', '/status', timeout=8)
+            _, data = longformer_proxy('GET', '/status', timeout=8)
             if isinstance(data, dict) and data.get('service') == 'SignalGuard':
-                return jsonify(service='SignalGuard', available=data.get('available', []))
+                return jsonify(data)
         except Exception:
-            return jsonify(service='SignalGuard', available=[])
+            pass
+        return jsonify(service='SignalGuard', available=[])
     return jsonify(service='SignalGuard',available=[k for k in FOLDERS if available(k)])
 
 @app.post('/predict')
@@ -283,15 +285,17 @@ def score():
     limit(('score',g.account[0]),30)
     obj=request.get_json()
     if type(obj)!=dict or type(obj.get('k'))!=int or type(obj.get('rows'))!=list:abort(400)
-    if longformer_url():
+    if longformer_cfg():
+        if not slots.acquire(blocking=False):return jsonify(error='Busy, please retry.'),503
         try:
-            return jsonify(longformer_req('POST', '/predict', {'k': obj['k'], 'rows': obj['rows']}, timeout=110))
+            st, data = longformer_proxy('POST', '/predict', {'k': obj['k'], 'rows': obj['rows']}, timeout=110)
+            return jsonify(data), st
         except HTTPError as exc:
-            if exc.code == 400:
-                return jsonify(error='Invalid message prefix.'), 400
-            return jsonify(error='Remote Longformer inference unavailable.'), 502
+            return jsonify(error='Invalid message prefix.' if exc.code == 400 else 'Remote Longformer unavailable.'), exc.code if exc.code in (400, 503) else 502
         except Exception:
-            return jsonify(error='Remote Longformer inference unavailable.'), 502
+            return jsonify(error='Remote Longformer unreachable.'), 502
+        finally:
+            slots.release()
     if not available(obj['k']):return jsonify(error='Longformer is local-only and not loaded here.'),503
     if not slots.acquire(blocking=False):return jsonify(error='Busy, please retry.'),503
     try:return jsonify(predict(obj['k'],obj['rows']))

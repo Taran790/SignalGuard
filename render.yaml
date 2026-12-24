@@ -15,3 +15,5 @@ services:
         sync: false
       - key: LONGFORMER_URL
         sync: false
+      - key: LONGFORMER_TOKEN
+        sync: false
