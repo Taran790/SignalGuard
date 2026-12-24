@@ -2,6 +2,8 @@
 import os, time, secrets, hashlib, base64, threading, json, re
 from pathlib import Path
 from collections import defaultdict, deque
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 from flask import Flask, request, jsonify, send_from_directory, g, abort
 from argon2.low_level import hash_secret_raw, Type
 from cryptography.fernet import Fernet, InvalidToken
@@ -26,10 +28,11 @@ cookie = '__Host-sg' if secure else 'sg_preview'
 sessions = {}
 gemini_keys = {}
 data_lock=threading.RLock()
-def env_gemini_key():
-    key = os.environ.get('GEMINI_API_KEY') or os.environ.get('GOOGLE_API_KEY')
-    if key:
-        return key.strip()
+def read_config(*names):
+    for name in names:
+        val = os.environ.get(name)
+        if val and val.strip():
+            return val.strip()
     env_file = root / '.env'
     if env_file.is_file():
         for line in env_file.read_text(encoding='utf-8', errors='ignore').splitlines():
@@ -37,19 +40,66 @@ def env_gemini_key():
             if not line or line.startswith('#') or '=' not in line:
                 continue
             k, v = line.split('=', 1)
-            if k.strip() in ('GEMINI_API_KEY', 'GOOGLE_API_KEY'):
+            if k.strip() in names:
                 val = v.strip().strip('"').strip("'")
                 if val:
                     return val
     return ''
+def env_gemini_key():
+    return read_config('GEMINI_API_KEY', 'GOOGLE_API_KEY')
+def supabase_cfg():
+    url = read_config('SUPABASE_URL').rstrip('/')
+    key = read_config('SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_KEY')
+    return (url, key) if (url and key) else None
+def supabase_req(method, path, body=None, extra=None):
+    url, key = supabase_cfg()
+    headers = {'apikey': key, 'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'}
+    if extra:
+        headers.update(extra)
+    data = json.dumps(body).encode() if body is not None else None
+    req = Request(f'{url}{path}', data=data, headers=headers, method=method)
+    with urlopen(req, timeout=15) as resp:
+        raw = resp.read()
+        return json.loads(raw.decode()) if raw else None
+def read_profile(uid):
+    if supabase_cfg():
+        rows = supabase_req('GET', f'/rest/v1/sg_accounts?uid=eq.{uid}&select=profile_b64')
+        return base64.b64decode(rows[0]['profile_b64']) if rows and rows[0].get('profile_b64') else None
+    profile = store / (uid + '.profile')
+    with data_lock:
+        return profile.read_bytes() if profile.exists() else None
+def create_profile(uid, payload):
+    if supabase_cfg():
+        try:
+            supabase_req('POST', '/rest/v1/sg_accounts', {'uid': uid, 'profile_b64': base64.b64encode(payload).decode()}, {'Prefer': 'return=minimal'})
+            return True
+        except HTTPError as exc:
+            if exc.code == 409:
+                return False
+            raise
+    profile = store / (uid + '.profile')
+    with data_lock:
+        if profile.exists():
+            return False
+        profile.write_bytes(payload)
+        return True
+def read_scans(uid):
+    if supabase_cfg():
+        rows = supabase_req('GET', f'/rest/v1/sg_accounts?uid=eq.{uid}&select=scans_b64')
+        return base64.b64decode(rows[0]['scans_b64']) if rows and rows[0].get('scans_b64') else None
+    filename = store / (uid + '.scans')
+    with data_lock:
+        return filename.read_bytes() if filename.exists() else None
+def write_scans(uid, box, items):
+    payload = box.encrypt(json.dumps(items, ensure_ascii=False).encode())
+    if supabase_cfg():
+        supabase_req('PATCH', f'/rest/v1/sg_accounts?uid=eq.{uid}', {'scans_b64': base64.b64encode(payload).decode()}, {'Prefer': 'return=minimal'})
+        return
+    with data_lock:
+        (store / (uid + '.scans')).write_bytes(payload)
 def derive(password,salt):
     key=hash_secret_raw(password.encode(),salt,time_cost=3,memory_cost=65536,parallelism=2,hash_len=32,type=Type.ID)
     return Fernet(base64.urlsafe_b64encode(key))
-
-def write_history(filename,box,items):
-    payload=box.encrypt(json.dumps(items,ensure_ascii=False).encode())
-    with data_lock:
-        filename.write_bytes(payload)
 
 session_life = 8*3600
 limiter = defaultdict(deque)
@@ -102,7 +152,7 @@ def health():
     ok=all(available(k) for k in FOLDERS)
     if os.environ.get('REQUIRE_LONGFORMER')=='1' and not ok:
         return jsonify(ready=False,longformer=False),503
-    return jsonify(ready=True,longformer=ok),200
+    return jsonify(ready=True,longformer=ok,storage='supabase' if supabase_cfg() else 'local'),200
 
 @app.get('/')
 def home():
@@ -152,15 +202,12 @@ def authenticate():
     if not auth_slots.acquire(blocking=False):abort(429)
     try:
         uid=digest(email).hex()
-        profile=store/(uid+'.profile')
-        with data_lock:existing=profile.read_bytes() if profile.exists() else None
+        existing=read_profile(uid)
         salt=existing[:16] if existing else secrets.token_bytes(16)
         box=derive(password,salt)
         if request.path=='/register':
             limit(('signup',ip),12,3600)
-            with data_lock:
-                if profile.exists():return jsonify(error='Unable to register this address. Try signing in.'),409
-                profile.write_bytes(salt+box.encrypt(b'account'))
+            if not create_profile(uid,salt+box.encrypt(b'account')):return jsonify(error='Unable to register this address. Try signing in.'),409
         else:
             try:
                 if not existing or box.decrypt(existing[16:])!=b'account':raise InvalidToken
@@ -190,10 +237,9 @@ def session():return jsonify(user=g.account[1])
 @app.route('/history',methods=['GET','POST'])
 def history():
     uid,email,box,_=g.account
-    filename=store/(uid+'.scans')
     if request.method=='GET':
-        with data_lock:
-            items=json.loads(box.decrypt(filename.read_bytes())) if filename.exists() else []
+        raw=read_scans(uid)
+        items=json.loads(box.decrypt(raw)) if raw else []
         return jsonify(user=email,scans=items)
     items=request.get_json()
     if type(items)!=list or len(items)>200:abort(400)
@@ -203,7 +249,7 @@ def history():
         if type(item['chat'])!=list or not 1<=len(item['chat'])<=500:abort(400)
         for r in item['chat']:
             if type(r)!=list or len(r)!=2 or type(r[0])!=int or r[0] not in (0,1) or type(r[1])!=str or not 1<=len(r[1])<=3000:abort(400)
-    write_history(filename,box,items)
+    write_scans(uid,box,items)
     return jsonify(ok=True)
 
 @app.get('/status')
