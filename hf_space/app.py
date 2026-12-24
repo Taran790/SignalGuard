@@ -19,6 +19,13 @@ import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+try:
+    import spaces
+    _gpu = spaces.GPU
+except Exception:
+    def _gpu(fn):
+        return fn
+
 from inference import FOLDERS, available, predict
 from restore_models import restore
 
@@ -87,14 +94,16 @@ async def score(request: Request, authorization: str | None = Header(default=Non
         slots.release()
 
 
+@_gpu
+def refresh_status():
+    return {'available': [k for k in FOLDERS if available(k)], 'error': boot_error or None}
+
+
 with gr.Blocks(title='SignalGuard Longformer') as demo:
     gr.Markdown('# SignalGuard Longformer Backend')
     gr.Markdown('Endpoints active for Render proxy: `/health`, `/status`, `/predict`.')
     out = gr.JSON(label='Loaded checkpoints')
-    gr.Button('Refresh status').click(
-        lambda: {'available': [k for k in FOLDERS if available(k)], 'error': boot_error or None},
-        outputs=out,
-    )
+    gr.Button('Refresh status').click(refresh_status, outputs=out)
 
 app = gr.mount_gradio_app(api, demo, path='/')
 
