@@ -63,6 +63,10 @@ def status_api(token=''):
 
 
 @_gpu
+def gpu_probe():
+    return {'service': 'SignalGuard', 'gpu_hook': True}
+
+
 def predict_api(k=2, rows_json='[]', token=''):
     if not check_token(token):
         return {'error': 'Unauthorized', 'status_code': 401}
@@ -94,6 +98,7 @@ with gr.Blocks(title='SignalGuard Longformer') as demo:
     with gr.Row():
         gr.Button('Status').click(status_api, inputs=[tok_in], outputs=out, api_name='status')
         gr.Button('Predict').click(predict_api, inputs=[k_in, rows_in, tok_in], outputs=out, api_name='predict')
+        gr.Button('GPU Probe').click(gpu_probe, outputs=out, api_name='gpu_probe')
 
 
 if __name__ == '__main__':
