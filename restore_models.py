@@ -4,7 +4,12 @@ from urllib.request import Request, urlopen
 import hashlib,json,time,shutil
 root=Path(__file__).resolve().parent
 def checksum(path):
-    with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+    if hasattr(hashlib,'file_digest'):
+        with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+    return h.hexdigest()
 def restore(folder,expected):
     target=root/'models'/folder/'model.safetensors'
     if target.exists() and checksum(target)==expected:return

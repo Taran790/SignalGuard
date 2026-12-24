@@ -1,9 +1,18 @@
 """Gradio-compatible FastAPI Longformer inference backend for Hugging Face Spaces."""
+import hashlib
 import json
 import os
 import secrets
 import threading
 from pathlib import Path
+
+if not hasattr(hashlib, 'file_digest'):
+    def _file_digest(fileobj, digest):
+        h = hashlib.new(digest)
+        for chunk in iter(lambda: fileobj.read(1024 * 1024), b''):
+            h.update(chunk)
+        return h
+    hashlib.file_digest = _file_digest
 
 import gradio as gr
 import uvicorn
@@ -24,6 +33,7 @@ def restore_background():
     try:
         checksums = json.loads((ROOT / 'checksums.json').read_text(encoding='utf-8'))
         for folder, digest in checksums.items():
+            (ROOT / 'models' / folder).mkdir(parents=True, exist_ok=True)
             restore(folder, digest)
     except Exception as exc:
         boot_error = f'{type(exc).__name__}: {exc}'
