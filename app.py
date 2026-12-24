@@ -47,6 +47,18 @@ def read_config(*names):
     return ''
 def env_gemini_key():
     return read_config('GEMINI_API_KEY', 'GOOGLE_API_KEY')
+def longformer_url():
+    return read_config('LONGFORMER_URL').rstrip('/')
+def longformer_req(method, path, body=None, timeout=10):
+    base = longformer_url()
+    headers = {'Content-Type': 'application/json'}
+    tok = read_config('LONGFORMER_TOKEN')
+    if tok:
+        headers['Authorization'] = f'Bearer {tok}'
+    data = json.dumps(body).encode() if body is not None else None
+    req = Request(f'{base}{path}', data=data, headers=headers, method=method)
+    with urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
 def supabase_cfg():
     url = read_config('SUPABASE_URL').rstrip('/')
     key = read_config('SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_KEY')
@@ -152,9 +164,10 @@ def throttled(_):return jsonify(error='Too many attempts. Please wait before try
 @app.get('/health')
 def health():
     ok=all(available(k) for k in FOLDERS)
-    if os.environ.get('REQUIRE_LONGFORMER')=='1' and not ok:
+    remote = bool(longformer_url())
+    if os.environ.get('REQUIRE_LONGFORMER')=='1' and not ok and not remote:
         return jsonify(ready=False,longformer=False),503
-    return jsonify(ready=True,longformer=ok,storage='supabase' if supabase_cfg() else 'local'),200
+    return jsonify(ready=True,longformer='remote' if remote else ok,storage='supabase' if supabase_cfg() else 'local'),200
 
 @app.get('/')
 def home():
@@ -255,13 +268,30 @@ def history():
     return jsonify(ok=True)
 
 @app.get('/status')
-def status():return jsonify(service='SignalGuard',available=[k for k in FOLDERS if available(k)])
+def status():
+    if longformer_url():
+        try:
+            data = longformer_req('GET', '/status', timeout=8)
+            if isinstance(data, dict) and data.get('service') == 'SignalGuard':
+                return jsonify(service='SignalGuard', available=data.get('available', []))
+        except Exception:
+            return jsonify(service='SignalGuard', available=[])
+    return jsonify(service='SignalGuard',available=[k for k in FOLDERS if available(k)])
 
 @app.post('/predict')
 def score():
     limit(('score',g.account[0]),30)
     obj=request.get_json()
     if type(obj)!=dict or type(obj.get('k'))!=int or type(obj.get('rows'))!=list:abort(400)
+    if longformer_url():
+        try:
+            return jsonify(longformer_req('POST', '/predict', {'k': obj['k'], 'rows': obj['rows']}, timeout=110))
+        except HTTPError as exc:
+            if exc.code == 400:
+                return jsonify(error='Invalid message prefix.'), 400
+            return jsonify(error='Remote Longformer inference unavailable.'), 502
+        except Exception:
+            return jsonify(error='Remote Longformer inference unavailable.'), 502
     if not available(obj['k']):return jsonify(error='Longformer is local-only and not loaded here.'),503
     if not slots.acquire(blocking=False):return jsonify(error='Busy, please retry.'),503
     try:return jsonify(predict(obj['k'],obj['rows']))

@@ -1,4 +1,4 @@
-﻿*
+*
 !/.gitignore
 !/README.md
 !/LICENSE
@@ -8,6 +8,8 @@
 !/Dockerfile
 !/.dockerignore
 !/render.yaml
+!/hf_longformer/
+!/hf_longformer/*
 !/checksums.json
 !/restore_models.py
 !/test_app.py
