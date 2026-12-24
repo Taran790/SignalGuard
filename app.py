@@ -100,7 +100,9 @@ def throttled(_):return jsonify(error='Too many attempts. Please wait before try
 @app.get('/health')
 def health():
     ok=all(available(k) for k in FOLDERS)
-    return jsonify(ready=ok),200 if ok else 503
+    if os.environ.get('REQUIRE_LONGFORMER')=='1' and not ok:
+        return jsonify(ready=False,longformer=False),503
+    return jsonify(ready=True,longformer=ok),200
 
 @app.get('/')
 def home():
@@ -212,6 +214,7 @@ def score():
     limit(('score',g.account[0]),30)
     obj=request.get_json()
     if type(obj)!=dict or type(obj.get('k'))!=int or type(obj.get('rows'))!=list:abort(400)
+    if not available(obj['k']):return jsonify(error='Longformer is local-only and not loaded here.'),503
     if not slots.acquire(blocking=False):return jsonify(error='Busy, please retry.'),503
     try:return jsonify(predict(obj['k'],obj['rows']))
     except ValueError:return jsonify(error='Invalid message prefix.'),400

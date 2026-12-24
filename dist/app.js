@@ -195,31 +195,32 @@ new MutationObserver(sync).observe($('result'),{childList:true});sync()
 const lfURL='/'
 let enabled=false,available=[],lfKey='',lfData=null,lfVersion=0,lastStatusCheck=0
 const controls=document.createElement('div')
-controls.className='lfControls';document.querySelector('.timeline h3').textContent='XGBoost progression'
+controls.className='lfControls';controls.hidden=true;document.querySelector('.timeline h3').textContent='XGBoost progression'
 controls.innerHTML='<button id="connect" class="border">'+icon('layers')+'Compare models</button>'
 $('result').after(controls)
 function toggleControls(){
  $('connect').innerHTML=icon('layers')+(enabled?'XGBoost only':'Compare models')
  $('connect').disabled=false
 }
-async function connectModels(){
+async function connectModels(manual=false){
  $('connect').disabled=true;$('connect').textContent='Connecting…'
  try{
  const status=await fetch(lfURL+'status',{cache:'no-store',signal:AbortSignal.timeout(7000)}).then(r=>r.json())
  if(status.service!=='SignalGuard')throw Error()
  available=status.available.filter(k=>steps.includes(k))
+ controls.hidden=!available.length
+ if(!available.length){enabled=false;lfKey='';render();if(manual)setupModels(true);return}
  enabled=true;lfKey='';render()
- if(!available.length)setupModels(true)
- }catch{setupModels(false)}
+ }catch{if(manual)setupModels(false)}
  finally{toggleControls()}
 }
 function setupModels(){
- modal('Longformer unavailable','<p>Check your connection and try again. XGBoost remains available.</p><button id="retry" class="primary">Retry</button>')
- $('retry').onclick=()=>{dialog.close();connectModels()}
+ modal('Longformer unavailable','<p>Longformer is local-only or still loading. XGBoost remains available.</p><button id="retry" class="primary">Retry</button>')
+ $('retry').onclick=()=>{dialog.close();connectModels(true)}
 }
 $('connect').onclick=()=>{
  if(enabled){enabled=false;lfVersion++;lfData=null;lfKey='';toggleControls();render();return}
- connectModels()
+ connectModels(true)
 }
 function dual(){
  document.querySelector('.risk h2').lastChild.textContent=enabled?'Model comparison':'Risk assessment'
