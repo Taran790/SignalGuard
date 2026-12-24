@@ -53,7 +53,9 @@ def supabase_cfg():
     return (url, key) if (url and key) else None
 def supabase_req(method, path, body=None, extra=None):
     url, key = supabase_cfg()
-    headers = {'apikey': key, 'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'}
+    headers = {'apikey': key, 'Content-Type': 'application/json'}
+    if not key.startswith('sb_secret_'):
+        headers['Authorization'] = f'Bearer {key}'
     if extra:
         headers.update(extra)
     data = json.dumps(body).encode() if body is not None else None
