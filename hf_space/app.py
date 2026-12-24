@@ -1,64 +1,64 @@
-"""Gradio + FastAPI Longformer inference backend for Hugging Face Spaces (Free SDK)."""
+"""Gradio-compatible FastAPI Longformer inference backend for Hugging Face Spaces."""
 import json
 import os
 import secrets
 import threading
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+
 import gradio as gr
+import uvicorn
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+
 from inference import FOLDERS, available, predict
+from restore_models import restore
 
 ROOT = Path(__file__).resolve().parent
 TOKEN = os.environ.get('LONGFORMER_TOKEN', '').strip()
 slots = threading.BoundedSemaphore(2)
-restore_state = {'running': False, 'error': ''}
+boot_error = ''
 
 
-def ensure_models():
-    if all(available(k) for k in FOLDERS):
-        return
-    restore_state['running'] = True
+def restore_background():
+    global boot_error
     try:
-        from restore_models import restore
         checksums = json.loads((ROOT / 'checksums.json').read_text(encoding='utf-8'))
         for folder, digest in checksums.items():
             restore(folder, digest)
     except Exception as exc:
-        restore_state['error'] = f'{type(exc).__name__}: {exc}'
-    finally:
-        restore_state['running'] = False
+        boot_error = f'{type(exc).__name__}: {exc}'
 
 
-threading.Thread(target=ensure_models, daemon=True).start()
+threading.Thread(target=restore_background, daemon=True).start()
 
 
-def check_auth(request: Request):
+def check_auth(authorization: str | None):
     if not TOKEN:
         return
-    auth = request.headers.get('Authorization', '')
-    if not (auth.startswith('Bearer ') and secrets.compare_digest(auth[7:].strip(), TOKEN)):
+    if not authorization or not authorization.startswith('Bearer '):
+        raise HTTPException(status_code=401, detail='Unauthorized')
+    if not secrets.compare_digest(authorization[7:].strip(), TOKEN):
         raise HTTPException(status_code=401, detail='Unauthorized')
 
 
-api = FastAPI(title='SignalGuard Longformer')
+api = FastAPI()
 
 
 @api.get('/health')
 def health():
-    ready = [k for k in FOLDERS if available(k)]
-    return {'ready': len(ready) == len(FOLDERS), 'available': ready, 'downloading': restore_state['running'], 'error': restore_state['error'], 'service': 'SignalGuard'}
+    avail = [k for k in FOLDERS if available(k)]
+    return {'ready': len(avail) == len(FOLDERS), 'available': avail, 'error': boot_error or None}
 
 
 @api.get('/status')
-def status(request: Request):
-    check_auth(request)
+def status(authorization: str | None = Header(default=None)):
+    check_auth(authorization)
     return {'service': 'SignalGuard', 'available': [k for k in FOLDERS if available(k)]}
 
 
 @api.post('/predict')
-async def score(request: Request):
-    check_auth(request)
+async def score(request: Request, authorization: str | None = Header(default=None)):
+    check_auth(authorization)
     try:
         obj = await request.json()
     except Exception:
@@ -66,30 +66,27 @@ async def score(request: Request):
     if type(obj) != dict or type(obj.get('k')) != int or type(obj.get('rows')) != list:
         raise HTTPException(status_code=400, detail='Invalid payload')
     if not available(obj['k']):
-        return JSONResponse({'error': 'Model checkpoint still loading.'}, status_code=503)
+        return JSONResponse({'error': 'Model checkpoint still downloading or unavailable.'}, status_code=503)
     if not slots.acquire(blocking=False):
         return JSONResponse({'error': 'Busy, please retry.'}, status_code=503)
     try:
         return predict(obj['k'], obj['rows'])
     except ValueError:
-        return JSONResponse({'error': 'Invalid message prefix.'}, status_code=400)
+        raise HTTPException(status_code=400, detail='Invalid message prefix.')
     finally:
         slots.release()
 
 
-def status_md():
-    ready = [k for k in FOLDERS if available(k)]
-    return f"Loaded checkpoints: **{ready or 'None yet'}** | Downloading: **{restore_state['running']}**" + (f" | Error: `{restore_state['error']}`" if restore_state['error'] else '')
-
-
 with gr.Blocks(title='SignalGuard Longformer') as demo:
-    gr.Markdown('# SignalGuard Longformer Service\nServes `/status` and `/predict` for SignalGuard.')
-    out = gr.Markdown(value=status_md)
-    gr.Button('Refresh model status').click(fn=status_md, outputs=out)
-
+    gr.Markdown('# SignalGuard Longformer Backend')
+    gr.Markdown('Endpoints active for Render proxy: `/health`, `/status`, `/predict`.')
+    out = gr.JSON(label='Loaded checkpoints')
+    gr.Button('Refresh status').click(
+        lambda: {'available': [k for k in FOLDERS if available(k)], 'error': boot_error or None},
+        outputs=out,
+    )
 
 app = gr.mount_gradio_app(api, demo, path='/')
 
 if __name__ == '__main__':
-    import uvicorn
     uvicorn.run(app, host='0.0.0.0', port=int(os.getenv('PORT', '7860')))
